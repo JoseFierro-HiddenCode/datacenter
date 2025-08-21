@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<title>Josefierr004</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+:root {
+  --bg:#0b0f1a; --card:#121826; --text:#e6edf3; --muted:#9fb3c8; --accent:#3dd9eb;
+}
+html,body { margin:0; height:100%; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, Segoe UI, Roboto, Inter, Arial; }
+#app { position:fixed; inset:0; display:grid; grid-template-columns:320px 1fr; }
+#sidebar {
+  background: linear-gradient(180deg, rgba(18,24,38,.9), rgba(18,24,38,.6));
+  backdrop-filter: blur(8px);
+  border-right:1px solid rgba(255,255,255,.06);
+  padding:16px; display:flex; flex-direction:column; gap:12px; z-index:2;
+  overflow:auto;
+}
+.card {
+  background: var(--card); border:1px solid rgba(255,255,255,.06);
+  border-radius:14px; padding:12px; box-shadow:0 10px 30px rgba(0,0,0,.25);
+}
+.row { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+h1 { font-size:20px; margin:0 0 6px; }
+small { color: var(--muted); }
+button {
+  background: var(--accent); color:#001018; border:none; border-radius:10px;
+  padding:8px 12px; font-weight:600; cursor:pointer;
+}
+button:active { transform: translateY(1px); }
+.legend { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+.chip { display:inline-flex; align-items:center; gap:6px; background: #0f1524; border:1px solid rgba(255,255,255,.08); padding:6px 8px; border-radius:999px; font-size:12px; cursor:pointer; }
+.chip.selected { border-color:#3dd9eb; }
+.dot { width:10px; height:10px; border-radius:50%; }
+#globe { position:relative; }
+#tooltip {
+  position: fixed; pointer-events:none; transform: translate(10px,10px);
+  background: rgba(0,0,0,.8); color:#fff; padding:8px 10px; border-radius:8px;
+  font-size:12px; border:1px solid rgba(255,255,255,.15); display:none; z-index:3;
+  max-width:300px; line-height:1.3;
+}
+#eventDetail { margin-top:12px; background: #121826; padding:10px; border-radius:12px; font-size:13px; display:none; }
+input[type="range"] { width:100%; }
+@media (max-width:900px){
+  #app { grid-template-columns:1fr; }
+  #sidebar { position:absolute; width:100%; height:300px; overflow:auto; }
+  #globe { margin-top:300px; }
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="card">
+      <div class="row">
+        <div>
+          <h1>JoséFierro DataCenter</h1>
+          <small>Datos en vivo de <strong>EONET v3</strong></small>
+        </div>
+        <button id="btnRefresh">Refrescar</button>
+      </div>
+      <div style="margin-top:6px;">
+        <small>Eventos: <span id="evCount">0</span></small><br/>
+        <small>Última actualización: <span id="lastUpdate">—</span></small>
+      </div>
+      <div class="legend" id="legend"></div>
+    </div>
+    <div class="card">
+      <strong>Filtro por categoría</strong>
+      <div class="legend" id="filterLegend"></div>
+    </div>
+    <div class="card">
+      <strong>Timeline (últimos 30 días)</strong>
+      <input type="range" id="timeline" min="0" max="30" value="30">
+      <small>Mostrar eventos hasta: <span id="timelineDate">hoy</span></small>
+    </div>
+    <div class="card" id="eventDetail"></div>
+  </aside>
+  <main id="globe"></main>
+</div>
+<div id="tooltip"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/globe.gl"></script>
+<script>
+const EONET_URL = 'https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=200';
+const CATEGORY_COLORS = {
+  Wildfires:'#ff5d5d','Severe Storms':'#ffd166',Floods:'#6ee7b7',Volcanoes:'#c084fc',
+  'Icebergs':'#60a5fa','Sea and Lake Ice':'#60a5fa',Drought:'#f59e0b',Dust:'#f59e0b',default:'#a3a3a3'
+};
+const tooltip = document.getElementById('tooltip');
+const evCountEl = document.getElementById('evCount');
+const lastUpdateEl = document.getElementById('lastUpdate');
+const btnRefresh = document.getElementById('btnRefresh');
+const eventDetail = document.getElementById('eventDetail');
+const timeline = document.getElementById('timeline');
+const timelineDate = document.getElementById('timelineDate');
+const filterLegend = document.getElementById('filterLegend');
+
+const globeEl = document.getElementById('globe');
+const world = Globe()(globeEl)
+  .globeImageUrl('earth_texture.jpg')
+  .bumpImageUrl('clouds.png') // nubes semitransparentes
+  .showAtmosphere(true)
+  .atmosphereColor('lightskyblue')
+  .atmosphereAltitude(0.2)
+  .backgroundColor('#000011')
+  .pointAltitude(0.02)
+  .pointRadius(0.6)
+  .pointColor(d=>d.color||CATEGORY_COLORS.default)
+  .pointLabel(d=>`
+    <div><strong>${d.title}</strong></div>
+    <div><small>${d.category}</small></div>
+    <div><small>${new Date(d.date).toLocaleString()}</small></div>
+  `);
+
+const controls = world.controls();
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.5;
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+world.pointOfView({ altitude: 2.3 });
+
+let allEvents=[], filteredCategories=new Set();
+
+// Fetch EONET
+async function fetchEONET(){
+  try {
+    const res = await fetch(EONET_URL,{cache:'no-store'});
+    if(!res.ok) throw new Error(res.status);
+    const json = await res.json();
+    const events = (json.events||[]).map(ev=>{
+      const g = ev.geometry?.[ev.geometry.length-1];
+      const coords = g?.coordinates;
+      const [lng,lat] = Array.isArray(coords)?coords:[null,null];
+      const cat = ev.categories?.[0]?.title||'Other';
+      const color = CATEGORY_COLORS[cat]||CATEGORY_COLORS.default;
+      // jitter leve para que no se amontonen puntos
+      const jitter = 0.2*Math.random();
+      return {id:ev.id,title:ev.title,category:cat,color,lat:lat+jitter,lng:lng+jitter,date:g?.date||new Date().toISOString(),link:ev.sources?.[0]?.url||null};
+    }).filter(d=>Number.isFinite(d.lat)&&Number.isFinite(d.lng));
+    allEvents = events;
+    updateGlobe();
+    populateFilterLegend();
+    evCountEl.textContent = events.length;
+    lastUpdateEl.textContent = new Date().toLocaleString();
+  } catch(err){
+    console.warn('Fallback local',err);
+    allEvents = [{title:'Incendio — Amazonas',category:'Wildfires',color:CATEGORY_COLORS.Wildfires,lat:-3.47,lng:-62.22,date:new Date().toISOString(),link:'https://eonet.gsfc.nasa.gov/'}];
+    updateGlobe();
+  }
+}
+
+function updateGlobe(){
+  const days = parseInt(timeline.value);
+  const dateLimit = new Date();
+  dateLimit.setDate(dateLimit.getDate()-(30-days));
+  timelineDate.textContent = dateLimit.toLocaleDateString();
+  let points = allEvents.filter(ev=>{
+    let passCategory = filteredCategories.size===0||filteredCategories.has(ev.category);
+    let passDate = new Date(ev.date)>=dateLimit;
+    return passCategory&&passDate;
+  });
+  // animación leve de "latido"
+  const time = Date.now()*0.002;
+  points.forEach(p=>p.altitude=0.02+0.01*Math.sin(time+Math.random()*5));
+  world.pointsData(points);
+}
+
+function populateFilterLegend(){
+  const cats = Array.from(new Set(allEvents.map(ev=>ev.category)));
+  filterLegend.innerHTML='';
+  cats.forEach(cat=>{
+    const div = document.createElement('div');
+    div.className='chip';
+    div.style.borderColor=CATEGORY_COLORS[cat];
+    div.innerHTML=`<div class="dot" style="background:${CATEGORY_COLORS[cat]}"></div>${cat}`;
+    div.onclick=()=>{
+      if(filteredCategories.has(cat)) filteredCategories.delete(cat);
+      else filteredCategories.add(cat);
+      div.classList.toggle('selected');
+      updateGlobe();
+    }
+    filterLegend.appendChild(div);
+  });
+}
+
+timeline.addEventListener('input',updateGlobe);
+btnRefresh.addEventListener('click',fetchEONET);
+
+world.onPointHover(point=>{
+  if(point){
+    tooltip.style.display='block';
+    tooltip.innerHTML=`
+      <strong>${point.title}</strong><br/>
+      <small>${point.category}</small><br/>
+      <small>${new Date(point.date).toLocaleString()}</small>
+    `;
+  } else tooltip.style.display='none';
+});
+
+world.onPointClick(point=>{
+  if(!point){ eventDetail.style.display='none'; return; }
+  eventDetail.style.display='block';
+  eventDetail.innerHTML=`
+    <h3>${point.title}</h3>
+    <p><strong>Categoría:</strong> ${point.category}</p>
+    <p><strong>Fecha:</strong> ${new Date(point.date).toLocaleString()}</p>
+    <p><strong>Coordenadas:</strong> ${point.lat.toFixed(2)}, ${point.lng.toFixed(2)}</p>
+    ${point.link?`<p><a href="${point.link}" target="_blank">Fuente</a></p>`:''}
+  `;
+});
+
+window.addEventListener('mousemove',e=>{
+  tooltip.style.left=e.clientX+10+'px';
+  tooltip.style.top=e.clientY+10+'px';
+});
+
+fetchEONET();
+setInterval(updateGlobe,50); // actualiza efecto "latido"
+</script>
+</body>
+</html>
